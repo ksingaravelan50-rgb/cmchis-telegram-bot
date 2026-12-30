@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: cmchis-telegram-bot
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: ALLOWED_USER_IDS
+        sync: false
+      - key: SHOW_MEMBER_DETAILS
+        value: "true"
+      - key: WEBHOOK_SECRET
+        generateValue: true
