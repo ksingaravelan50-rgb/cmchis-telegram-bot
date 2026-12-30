@@ -58,7 +58,13 @@ state = {
     "token_has_colon": ":" in TOKEN,
     "token_len": len(TOKEN),
     "has_base_url": bool(BASE_URL),
+    "updates_received": 0,
+    "last_update_kind": "none",
+    "last_ocr": {},
 }
+
+_BG_TASKS: set[asyncio.Task] = set()
+_UPDATE_LOCK = asyncio.Semaphore(1)
 
 ptb_app: Application | None = None
 if TOKEN:
@@ -146,7 +152,18 @@ async def health():
         "token_present": state["token_present"],
         "token_has_colon": state["token_has_colon"],
         "has_base_url": state["has_base_url"],
+        "updates_received": state["updates_received"],
+        "last_update_kind": state["last_update_kind"],
+        "last_ocr": cb.LAST_OCR or state["last_ocr"],
     }
+
+
+async def _handle_update(update: Update) -> None:
+    async with _UPDATE_LOCK:
+        try:
+            await ptb_app.process_update(update)
+        except Exception as exc:
+            log.exception("Update processing failed: %s", type(exc).__name__)
 
 
 @app.post("/webhook")
@@ -162,5 +179,17 @@ async def telegram_webhook(
     payload = await request.json()
     update = Update.de_json(payload, ptb_app.bot)
     if update is not None:
-        asyncio.create_task(ptb_app.process_update(update))
+        state["updates_received"] += 1
+        msg = update.effective_message
+        if msg and msg.photo:
+            state["last_update_kind"] = "photo"
+        elif msg and msg.document:
+            state["last_update_kind"] = "document"
+        elif msg and msg.text:
+            state["last_update_kind"] = "text"
+        else:
+            state["last_update_kind"] = "other"
+        task = asyncio.create_task(_handle_update(update))
+        _BG_TASKS.add(task)
+        task.add_done_callback(_BG_TASKS.discard)
     return {"ok": True}

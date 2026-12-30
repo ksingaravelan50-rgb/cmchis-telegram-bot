@@ -1,5 +1,5 @@
 """All-in-one CMCHIS Telegram Bot (Termux, strict 333 box_adaptive OCR)."""
-import asyncio, getpass, html, io, logging, os, re, sys
+import asyncio, gc, getpass, html, io, logging, os, re, sys, time
 from pathlib import Path
 from urllib.parse import urljoin
 import pytesseract, requests
@@ -14,6 +14,7 @@ URL = "https://claim.cmchistn.com/Payer/PayerMembersearch.aspx"
 UA = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) Mobile"}
 TR = str.maketrans("OoQIDqgiIl|![]{}SsBZbGT", "00010991111111115582667")
 ENV = Path.home() / "cb.env"
+LAST_OCR = {}
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
@@ -236,7 +237,15 @@ def extract_333_and_urn(text):
                     _add(cards_exact, d)
 
         # 3. Border-artifact tolerance: e.g. '|3335 1234 3442|' or '1 3335 1234 3442 1'
-        #    (box borders read by Tesseract as | / I / 1 touching the 333 number)
+        #    Works even when other tokens/dates appear on the same line.
+        for m in re.finditer(
+            r"(?:^|[\s|I\[\]1l!:;,./\-])(3[\s]*3[\s]*3(?:[\s]*\d){9})(?:$|[\s|I\[\]1l!:;,./\-])",
+            ln_tr,
+        ):
+            d = re.sub(r"\D", "", m.group(1))
+            if len(d) == 12 and d.startswith("333"):
+                _add(cards_border, d)
+
         digits_only = re.sub(r"\D", "", ln_tr)
         if 12 <= len(digits_only) <= 16 and "333" in digits_only:
             for m in re.finditer(r"333\d{9}", digits_only):
@@ -244,7 +253,6 @@ def extract_333_and_urn(text):
                 if len(digits_only) == 12:
                     _add(cards_exact, d)
                 else:
-                    # Ensure extra leading/trailing chars look like border strokes (1/|/I/[/])
                     stripped = re.sub(r"^[\s|I\[\]1l!]+|[\s|I\[\]1l!]+$", "", ln_sep)
                     sd = re.sub(r"\D", "", stripped.translate(TR))
                     if sd == d or m.start() <= 2:
@@ -254,7 +262,6 @@ def extract_333_and_urn(text):
     flat = re.sub(r"[^0-9A-Za-z\s]", " ", (text or ""))
     flat_digits = re.sub(r"\s+", "", flat.translate(TR))
     for m in re.finditer(r"333\d{9}", flat_digits):
-        # Verify nearby original characters are mostly digits/spaces (not words)
         _add(cards_border, m.group(0))
 
     cards = cards_exact + [c for c in cards_border if c not in cards_exact]
@@ -293,15 +300,15 @@ def _pad_white(im, border=24):
     return ImageOps.expand(im, border=border, fill=255)
 
 
-def _scale(im, target_max=1800, min_max=1200):
+def _scale(im, target_max=1400, min_max=1000):
     w, h = im.size
     mx = max(w, h)
     if mx == 0:
         return im
     if mx < min_max:
-        sc = min(3.0, target_max / float(mx))
+        sc = min(2.5, target_max / float(mx))
         return im.resize((int(w * sc), int(h * sc)), Image.Resampling.LANCZOS)
-    if mx > 2400:
+    if mx > 1800:
         sc = target_max / float(mx)
         return im.resize((int(w * sc), int(h * sc)), Image.Resampling.LANCZOS)
     return im
@@ -358,7 +365,6 @@ def _find_bordered_boxes(im):
                 continue
             aspect = blen / float(bh)
             if 2.2 <= aspect <= 12.0:
-                # Trim INWARD slightly so thick box borders don't confuse Tesseract!
                 in_x = max(2, int(blen * 0.03))
                 in_y = max(2, int(bh * 0.12))
                 bx_inner = (
@@ -382,7 +388,7 @@ def _find_bordered_boxes(im):
     for _, _, bi, bp in boxes:
         if all(abs(bi[0] - u[0][0]) > w * 0.06 or abs(bi[1] - u[0][1]) > h * 0.06 for u in uniq):
             uniq.append((bi, bp))
-        if len(uniq) >= 6:
+        if len(uniq) >= 4:
             break
     return uniq
 
@@ -390,7 +396,7 @@ def _find_bordered_boxes(im):
 def _prep_crop(crop):
     cw, ch = crop.size
     if cw > 0 and ch > 0 and cw < 900:
-        sc = min(4.0, 1000.0 / float(cw))
+        sc = min(3.5, 950.0 / float(cw))
         crop = crop.resize((int(cw * sc), int(ch * sc)), Image.Resampling.LANCZOS)
     g = ImageOps.autocontrast(ImageOps.grayscale(crop), cutoff=1)
     sharp = g.filter(ImageFilter.UnsharpMask(radius=2.0, percent=200, threshold=2))
@@ -410,14 +416,9 @@ def _variants(rot, heavy=False):
     if heavy:
         th = _otsu(enh)
         otsu_img = enh.point(lambda p: 255 if p > th else 0, "L")
-        adp2 = _adaptive_bin(
-            auto.filter(ImageFilter.MedianFilter(3)),
-            radius=max(19, min(rot.size) // 18),
-            offset=6,
-        )
         inv = ImageOps.invert(enh)
         r_ch = ImageOps.autocontrast(rot.split()[0], cutoff=1)
-        out.extend([otsu_img, adp2, inv, r_ch])
+        out.extend([otsu_img, inv, r_ch])
     return out
 
 
@@ -425,7 +426,7 @@ def _scan_image(img, cfgs):
     """Return (exact_333_list, border_333_list, urn_list)."""
     exact_all, all_333, urn_all = [], [], []
     for cfg in cfgs:
-        txt = pytesseract.image_to_string(img, config=cfg)
+        txt = pytesseract.image_to_string(img, config=cfg, timeout=15)
         ex, cards, urns = extract_333_and_urn(txt)
         for x in ex:
             if x not in exact_all:
@@ -442,7 +443,6 @@ def _scan_image(img, cfgs):
 
 
 def _pick_best(votes):
-    """Majority-vote across OCR passes so noisy reads lose to the true 333 number."""
     if not votes:
         return None
     counts = {}
@@ -455,28 +455,67 @@ def _pick_best(votes):
     return None
 
 
-def ocr_read(raw_bytes):
+def ocr_read(raw_bytes, max_seconds=38.0):
+    deadline = time.monotonic() + max_seconds
     im = ImageOps.exif_transpose(Image.open(io.BytesIO(raw_bytes))).convert("RGB")
     box_cfgs = (
         "--oem 3 --psm 7 -c tessedit_char_whitelist=0123456789- ",
-        "--oem 3 --psm 6 -c tessedit_char_whitelist=0123456789- ",
         "--oem 3 --psm 7",
     )
-    # Full-image configs run WITHOUT digit whitelist first so Tamil text/QR don't hallucinate digits!
-    full_cfgs = (
-        "--oem 3 --psm 11",
-        "--oem 3 --psm 6",
-        "--oem 3 --psm 4",
-    )
+    full_cfgs = ("--oem 3 --psm 11", "--oem 3 --psm 6")
 
     votes_333 = []
     urn_found = None
 
-    # Pass 1: Bordered-box adaptive OCR (trimmed inward + white padding!)
-    for ang in (0, -90, 90, 180):
-        rot = _scale(im if ang == 0 else im.rotate(ang, expand=True))
+    def _time_up():
+        return time.monotonic() >= deadline
+
+    # Pass 1: Upright (0 deg) box_adaptive -> full image (fastest path on 0.1 vCPU!)
+    rot0 = _scale(im)
+    for bx_inner, _ in _find_bordered_boxes(rot0):
+        if _time_up():
+            break
+        for v in _prep_crop(rot0.crop(bx_inner))[:2]:
+            if _time_up():
+                break
+            ex, cards, urns = _scan_image(v, box_cfgs)
+            for c in ex:
+                votes_333.append((c, 0, "box_adaptive", 3))
+            for c in cards:
+                if c not in ex:
+                    votes_333.append((c, 0, "box_adaptive", 1))
+            if urns and not urn_found:
+                urn_found = ("urn", urns[0], 0, "box_adaptive")
+            if ex:
+                best = _pick_best(votes_333)
+                return "ration_card", best[0], best[1], best[2]
+
+    if not _time_up():
+        for v in _variants(rot0, heavy=False):
+            if _time_up():
+                break
+            ex, cards, urns = _scan_image(v, full_cfgs)
+            for c in ex:
+                votes_333.append((c, 0, "adaptive", 3))
+            for c in cards:
+                if c not in ex:
+                    votes_333.append((c, 0, "adaptive", 1))
+            if urns and not urn_found:
+                urn_found = ("urn", urns[0], 0, "adaptive")
+            if ex:
+                return "ration_card", ex[0], 0, "adaptive"
+
+    # Pass 2: Rotations (-90, 90, 180) with box_adaptive + fast full scan
+    for ang in (-90, 90, 180):
+        if _time_up():
+            break
+        rot = _scale(im.rotate(ang, expand=True))
         for bx_inner, _ in _find_bordered_boxes(rot):
-            for v in _prep_crop(rot.crop(bx_inner)):
+            if _time_up():
+                break
+            for v in _prep_crop(rot.crop(bx_inner))[:2]:
+                if _time_up():
+                    break
                 ex, cards, urns = _scan_image(v, box_cfgs)
                 for c in ex:
                     votes_333.append((c, ang, "box_adaptive", 3))
@@ -485,21 +524,13 @@ def ocr_read(raw_bytes):
                         votes_333.append((c, ang, "box_adaptive", 1))
                 if urns and not urn_found:
                     urn_found = ("urn", urns[0], ang, "box_adaptive")
-                # Early exit when two passes agree on the exact same 333 number
                 if ex:
-                    same = sum(1 for x in votes_333 if x[0] == ex[0])
-                    if same >= 2:
-                        return "ration_card", ex[0], ang, "box_adaptive"
-        # If angle 0 already got a clean exact 333 vote, return immediately after confirming
-        if ang == 0 and any(w >= 3 for _, _, _, w in votes_333):
-            best = _pick_best(votes_333)
-            return "ration_card", best[0], best[1], best[2]
-
-    # Pass 2: Full-image natural text scan (NO whitelist -> clean 333 extraction!)
-    for ang in (0, -90, 90, 180):
-        rot = _scale(im if ang == 0 else im.rotate(ang, expand=True))
-        for v in _variants(rot, heavy=False):
-            ex, cards, urns = _scan_image(v, full_cfgs)
+                    best = _pick_best(votes_333)
+                    return "ration_card", best[0], best[1], best[2]
+        if _time_up():
+            break
+        for v in _variants(rot, heavy=False)[:1]:
+            ex, cards, urns = _scan_image(v, ("--oem 3 --psm 11",))
             for c in ex:
                 votes_333.append((c, ang, "adaptive", 3))
             for c in cards:
@@ -510,34 +541,40 @@ def ocr_read(raw_bytes):
             if ex:
                 return "ration_card", ex[0], ang, "adaptive"
 
-    # Pass 3: Heavy fallback (Otsu, denoised adaptive, inverted, red channel, strips)
-    for ang in (0, -90, 90, 180):
-        rot = _scale(im if ang == 0 else im.rotate(ang, expand=True))
-        for v in _variants(rot, heavy=True):
-            ex, cards, urns = _scan_image(v, ("--oem 3 --psm 11", "--oem 3 --psm 6"))
+    # Pass 3: Upright heavy variants (Otsu, inverted, red channel) + strips
+    if not _time_up():
+        for v in _variants(rot0, heavy=True)[2:]:
+            if _time_up():
+                break
+            ex, cards, urns = _scan_image(v, ("--oem 3 --psm 11",))
             for c in ex:
-                votes_333.append((c, ang, "heavy", 2))
+                votes_333.append((c, 0, "heavy", 2))
             for c in cards:
                 if c not in ex:
-                    votes_333.append((c, ang, "heavy", 1))
+                    votes_333.append((c, 0, "heavy", 1))
             if urns and not urn_found:
-                urn_found = ("urn", urns[0], ang, "heavy")
+                urn_found = ("urn", urns[0], 0, "heavy")
             if ex:
                 best = _pick_best(votes_333)
                 return "ration_card", best[0], best[1], best[2]
 
-        w, h = rot.size
-        for y0, y1 in ((0.50, 1.0), (0.30, 0.85), (0.0, 0.55)):
-            crop = rot.crop((0, int(h * y0), w, int(h * y1)))
+    if not _time_up():
+        w, h = rot0.size
+        for y0, y1 in ((0.55, 1.0), (0.35, 0.80)):
+            if _time_up():
+                break
+            crop = rot0.crop((0, int(h * y0), w, int(h * y1)))
             for v in _prep_crop(crop)[:2]:
+                if _time_up():
+                    break
                 ex, cards, urns = _scan_image(v, ("--oem 3 --psm 11", "--oem 3 --psm 6"))
                 for c in ex:
-                    votes_333.append((c, ang, "strip", 2))
+                    votes_333.append((c, 0, "strip", 2))
                 for c in cards:
                     if c not in ex:
-                        votes_333.append((c, ang, "strip", 1))
+                        votes_333.append((c, 0, "strip", 1))
                 if urns and not urn_found:
-                    urn_found = ("urn", urns[0], ang, "strip")
+                    urn_found = ("urn", urns[0], 0, "strip")
                 if ex:
                     best = _pick_best(votes_333)
                     return "ration_card", best[0], best[1], best[2]
@@ -547,7 +584,7 @@ def ocr_read(raw_bytes):
         return "ration_card", best[0], best[1], best[2]
     if urn_found:
         return urn_found
-    return None, None, 0, ""
+    return None, None, 0, "timeout" if _time_up() else ""
 
 
 def fmt(kind, val, rows, msg, err, note=""):
@@ -623,21 +660,40 @@ async def on_text(u: Update, _):
 
 
 async def on_img(u: Update, _):
+    global LAST_OCR
     if not allowed(u):
         await u.message.reply_text("Access restricted.")
         return
     m = await u.message.reply_text("Reading 333... card number (OCR)...")
+    t0 = time.monotonic()
+    data = b""
     try:
         f = await (u.message.photo[-1] if u.message.photo
                    else u.message.document).get_file()
         data = bytes(await f.download_as_bytearray())
         k, v, ang, mode = await asyncio.to_thread(ocr_read, data)
     except Exception as e:
+        LAST_OCR.clear()
+        LAST_OCR.update({
+            "status": f"error:{type(e).__name__}",
+            "ms": int((time.monotonic() - t0) * 1000),
+            "bytes": len(data),
+        })
         log.exception("OCR fail")
         await m.edit_text("OCR error: " + str(e))
         return
+    finally:
+        gc.collect()
+    ms = int((time.monotonic() - t0) * 1000)
     if not k:
-        log.info("OCR miss (%d bytes) — no 333 number found", len(data))
+        LAST_OCR.clear()
+        LAST_OCR.update({
+            "status": "timeout" if mode == "timeout" else "no_333",
+            "mode": mode,
+            "ms": ms,
+            "bytes": len(data),
+        })
+        log.info("OCR miss (%d bytes, %dms, %s)", len(data), ms, mode)
         await m.edit_text(
             "❌ <b>333-nu start aagura 12-digit Ration Card number read panna mudiyala.</b>\n\n"
             "• <code>333...</code> box clear-ah theriyura close-up photo anuppunga\n"
@@ -645,7 +701,15 @@ async def on_img(u: Update, _):
             parse_mode=ParseMode.HTML,
         )
         return
-    log.info("OCR %s %s (%d deg, %s)", k, mask(v), ang, mode)
+    LAST_OCR.clear()
+    LAST_OCR.update({
+        "status": "found",
+        "mode": mode,
+        "angle": ang,
+        "ms": ms,
+        "bytes": len(data),
+    })
+    log.info("OCR %s %s (%d deg, %s, %dms)", k, mask(v), ang, mode, ms)
     await m.edit_text(f"📷 Detected: <code>{v}</code> ({mode}, {ang}°)\nChecking CMCHIS...", parse_mode=ParseMode.HTML)
     rows, msg, err = await asyncio.to_thread(cmchis_lookup, k, v)
     await m.edit_text(
