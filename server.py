@@ -41,9 +41,12 @@ BASE_URL = (
     or os.getenv("RENDER_EXTERNAL_URL", "").strip()
 ).rstrip("/")
 
-WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip() or (
-    hashlib.sha256(("cmchis-wh:" + TOKEN).encode("utf-8")).hexdigest()[:32]
-    if TOKEN
+_RAW_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
+# Telegram setWebhook secret_token ONLY allows [A-Za-z0-9_-] (1-256 chars).
+# Render's generateValue: true can contain '+', '/', or '=' which causes BadRequest.
+WEBHOOK_SECRET = (
+    hashlib.sha256(("cmchis-wh:" + (_RAW_SECRET or TOKEN)).encode("utf-8")).hexdigest()[:32]
+    if (_RAW_SECRET or TOKEN)
     else ""
 )
 
@@ -115,8 +118,9 @@ async def lifespan(app: FastAPI):
             state["webhook_set"] = True
             log.info("Webhook registered at %s", webhook_endpoint)
         except Exception as exc:
-            state["reason"] = f"webhook_error:{type(exc).__name__}"
-            log.warning("Failed to set webhook at startup: %s", exc)
+            err_text = str(exc).replace(TOKEN, "<TOKEN>") if TOKEN else str(exc)
+            state["reason"] = f"webhook_error:{type(exc).__name__}:{err_text[:120]}"
+            log.warning("Failed to set webhook at startup: %s", err_text)
     else:
         log.warning("RENDER_EXTERNAL_URL / WEBHOOK_URL not set; skipping set_webhook.")
 
