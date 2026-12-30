@@ -315,19 +315,25 @@ def _scale(im, target_max=1400, min_max=1000):
 
 
 def _find_bordered_boxes(im):
-    """Pure-Pillow detector for rectangular number boxes, trimmed inward to drop borders."""
+    """Pure-Pillow detector for the 333... number box anywhere in the photo.
+
+    Works regardless of card position (top, center, bottom, left, right, or
+    inside a phone screen) by checking dark horizontal borders, light interior
+    brightness, readable text-ink ratio, and box aspect ratio.
+    """
     w, h = im.size
-    tw = 360
+    tw = 420
     sc = tw / float(w)
     th = max(40, int(h * sc))
     small = ImageOps.autocontrast(
         ImageOps.grayscale(im.resize((tw, th))), cutoff=1
     )
-    bw = _adaptive_bin(small, radius=9, offset=14)
+    bw = _adaptive_bin(small, radius=9, offset=12)
     px = bw.load()
+    spx = small.load()
 
     hlines = []
-    min_run = int(tw * 0.16)
+    min_run = int(tw * 0.08)
     for y in range(2, th - 2):
         run, start = 0, 0
         for x in range(tw):
@@ -344,7 +350,7 @@ def _find_bordered_boxes(im):
 
     merged = []
     for y, x1, x2 in hlines:
-        if merged and abs(y - merged[-1][0]) <= 3 and abs(x1 - merged[-1][1]) < 22:
+        if merged and abs(y - merged[-1][0]) <= 3 and abs(x1 - merged[-1][1]) < 18:
             if (x2 - x1) > (merged[-1][2] - merged[-1][1]):
                 merged[-1] = (y, x1, x2)
         else:
@@ -355,9 +361,9 @@ def _find_bordered_boxes(im):
         aw = ax2 - ax1
         for y2, bx1, bx2 in merged[i + 1 :]:
             bh = y2 - y1
-            if bh < max(10, th // 26):
+            if bh < max(7, th // 38):
                 continue
-            if bh > int(th * 0.35):
+            if bh > int(th * 0.28):
                 break
             ox1, ox2 = max(ax1, bx1), min(ax2, bx2)
             blen = ox2 - ox1
@@ -365,32 +371,48 @@ def _find_bordered_boxes(im):
                 continue
             aspect = blen / float(bh)
             if 2.2 <= aspect <= 12.0:
-                in_x = max(2, int(blen * 0.03))
-                in_y = max(2, int(bh * 0.12))
+                # Sample interior brightness & dark-ink density to reject dark photos / empty banners
+                ix1, ix2 = ox1 + 2, max(ox1 + 3, ox2 - 2)
+                iy1, iy2 = y1 + 2, max(y1 + 3, y2 - 2)
+                step_x = max(1, (ix2 - ix1) // 20)
+                step_y = max(1, (iy2 - iy1) // 8)
+                lum_sum, dark_cnt, total_cnt = 0, 0, 0
+                for sy in range(iy1, iy2, step_y):
+                    for sx in range(ix1, ix2, step_x):
+                        v = spx[sx, sy]
+                        lum_sum += v
+                        if px[sx, sy] == 0:
+                            dark_cnt += 1
+                        total_cnt += 1
+                if total_cnt == 0:
+                    continue
+                mean_lum = lum_sum / float(total_cnt)
+                ink_ratio = dark_cnt / float(total_cnt)
+                # Good text boxes have light background & moderate ink (digits)
+                is_text_box = 0 if (mean_lum >= 115 and 0.02 <= ink_ratio <= 0.50) else 1
+                in_x = max(1, int(blen * 0.03))
+                in_y = max(1, int(bh * 0.06))
                 bx_inner = (
                     max(0, int((ox1 + in_x) / sc)),
                     max(0, int((y1 + in_y) / sc)),
                     min(w, int((ox2 - in_x) / sc)),
                     min(h, int((y2 - in_y) / sc)),
                 )
-                bx_pad = (
-                    max(0, int((ox1 - max(2, int(blen * 0.02))) / sc)),
-                    max(0, int((y1 - max(2, int(bh * 0.04))) / sc)),
-                    min(w, int((ox2 + max(2, int(blen * 0.02))) / sc)),
-                    min(h, int((y2 + max(2, int(bh * 0.04))) / sc)),
-                )
-                if bx_inner[2] > bx_inner[0] + 20 and bx_inner[3] > bx_inner[1] + 10:
-                    area = (bx_inner[2] - bx_inner[0]) * (bx_inner[3] - bx_inner[1])
-                    boxes.append((area, aspect, bx_inner, bx_pad))
+                if bx_inner[2] > bx_inner[0] + 18 and bx_inner[3] > bx_inner[1] + 8:
+                    # Prefer light-interior text boxes close to TN 333... aspect ratio (4.2-6.2)
+                    boxes.append((is_text_box, abs(aspect - 4.8), -mean_lum, bx_inner))
 
-    boxes.sort(key=lambda t: (abs(t[1] - 5.2), -t[0]))
+    boxes.sort(key=lambda t: (t[0], t[1], t[2]))
     uniq = []
-    for _, _, bi, bp in boxes:
-        if all(abs(bi[0] - u[0][0]) > w * 0.06 or abs(bi[1] - u[0][1]) > h * 0.06 for u in uniq):
-            uniq.append((bi, bp))
-        if len(uniq) >= 4:
+    for _, _, _, bi in boxes:
+        if all(
+            abs(bi[0] - u[0]) > w * 0.04 or abs(bi[1] - u[1]) > h * 0.015
+            for u in uniq
+        ):
+            uniq.append(bi)
+        if len(uniq) >= 8:
             break
-    return uniq
+    return [(bi, bi) for bi in uniq]
 
 
 def _prep_crop(crop):
@@ -455,7 +477,7 @@ def _pick_best(votes):
     return None
 
 
-def ocr_read(raw_bytes, max_seconds=38.0):
+def ocr_read(raw_bytes, max_seconds=50.0):
     deadline = time.monotonic() + max_seconds
     im = ImageOps.exif_transpose(Image.open(io.BytesIO(raw_bytes))).convert("RGB")
     box_cfgs = (
@@ -470,7 +492,31 @@ def ocr_read(raw_bytes, max_seconds=38.0):
     def _time_up():
         return time.monotonic() >= deadline
 
-    # Pass 1: Upright (0 deg) box_adaptive -> full image (fastest path on 0.1 vCPU!)
+    def _scan_quadrant(rot_img, ang):
+        nonlocal urn_found
+        rw, rh = rot_img.size
+        # TN Smart Ration Card puts AAY/PHH + tiny 333... box in the bottom-left area
+        for x0, y0, x1, y1 in ((0.0, 0.50, 0.50, 0.98), (0.05, 0.58, 0.45, 0.92)):
+            if _time_up():
+                return None
+            q = rot_img.crop((int(rw * x0), int(rh * y0), int(rw * x1), int(rh * y1)))
+            for v in _prep_crop(q)[:2]:
+                if _time_up():
+                    return None
+                ex, cards, urns = _scan_image(v, ("--oem 3 --psm 11", "--oem 3 --psm 6"))
+                for c in ex:
+                    votes_333.append((c, ang, "box_corner", 3))
+                for c in cards:
+                    if c not in ex:
+                        votes_333.append((c, ang, "box_corner", 1))
+                if urns and not urn_found:
+                    urn_found = ("urn", urns[0], ang, "box_corner")
+                if ex:
+                    best = _pick_best(votes_333)
+                    return "ration_card", best[0], best[1], best[2]
+        return None
+
+    # Pass 1: Upright (0 deg) box_adaptive -> bottom-left corner ROI -> full image
     rot0 = _scale(im)
     for bx_inner, _ in _find_bordered_boxes(rot0):
         if _time_up():
@@ -490,6 +536,10 @@ def ocr_read(raw_bytes, max_seconds=38.0):
                 best = _pick_best(votes_333)
                 return "ration_card", best[0], best[1], best[2]
 
+    hit = _scan_quadrant(rot0, 0)
+    if hit:
+        return hit
+
     if not _time_up():
         for v in _variants(rot0, heavy=False):
             if _time_up():
@@ -505,7 +555,7 @@ def ocr_read(raw_bytes, max_seconds=38.0):
             if ex:
                 return "ration_card", ex[0], 0, "adaptive"
 
-    # Pass 2: Rotations (-90, 90, 180) with box_adaptive + fast full scan
+    # Pass 2: Rotations (-90, 90, 180) with box_adaptive + corner ROI + fast full scan
     for ang in (-90, 90, 180):
         if _time_up():
             break
@@ -527,6 +577,9 @@ def ocr_read(raw_bytes, max_seconds=38.0):
                 if ex:
                     best = _pick_best(votes_333)
                     return "ration_card", best[0], best[1], best[2]
+        hit = _scan_quadrant(rot, ang)
+        if hit:
+            return hit
         if _time_up():
             break
         for v in _variants(rot, heavy=False)[:1]:
